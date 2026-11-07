@@ -10,6 +10,8 @@
 #include <QApplication>
 #include <QMainWindow>
 #include <QOpenGLWidget>
+#include <QOpenGLContext>
+#include <QPaintEvent>
 #include <QOpenGLFunctions_3_3_Core>
 #include <QOpenGLShaderProgram>
 #include <QMediaPlayer>
@@ -252,17 +254,30 @@ class Visual : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 public:
     explicit Visual(QWidget *p=nullptr):QOpenGLWidget(p),rng(1731) {
         setWindowFlag(Qt::Window,true); resize(1280,720);setMouseTracking(true);
-        timer.setTimerType(Qt::PreciseTimer);timer.setInterval(6); QObject::connect(&timer,&QTimer::timeout,this,[this]{update();});
-        clock.start(); last=clock.elapsed();
+        // Never drive QOpenGLWidget before Qt has created a usable context.
+        // Repeated update() calls after EGL_BAD_MATCH can cause an error storm.
+        timer.setTimerType(Qt::PreciseTimer);
+        timer.setInterval(6);
+        QObject::connect(&timer, &QTimer::timeout, this, [this] {
+            if (glFailureLatched || !glInitialized || !isValid() ||
+                !context() || !context()->isValid()) {
+                timer.stop();
+                return;
+            }
+            update();
+        });
+        clock.start();
+        last = clock.elapsed();
     }
+
     ~Visual() override {
-        if(context()){
-            QObject::disconnect(context(),nullptr,this,nullptr);
-            makeCurrent();attractorPack.release();goldenTorus.release();doneCurrent();
-        }
+        timer.stop();
+        if (context())
+            QObject::disconnect(context(), nullptr, this, nullptr);
+        releaseGlResources(true);
     }
     static int laserVariant(int value){return value==4?1:(value==5?3:4);}
-    void setEffect(int value) { cleanup(); if(effect!=value && value==9)circler.reset(); if(effect!=value && value==10)fog.reset(); if(effect!=value && value==11)crawler.reset(); if(effect!=value && value==12)attractorPack=AttractorPackScene(); if(effect!=value && value==13)goldenTorus.reset(); effect=value; if(effect>=4 && effect<=6){laser=std::make_unique<LaserScene>(laserVariant(effect));laser->setPartyMode(partyMode);laser->setPaletteBeats(paletteBeats);} setWindowTitle(QString("μSIK · %1 · F11 fullscreen · Esc close").arg(names().value(effect))); update(); }
+    void setEffect(int value) { cleanup(); if(effect!=value && value==9)circler.reset(); if(effect!=value && value==10)fog.reset(); if(effect!=value && value==11)crawler.reset(); if(effect!=value && value==12)attractorPack=AttractorPackScene(); if(effect!=value && value==13)goldenTorus.reset(); effect=value; if(effect>=4 && effect<=6){laser=std::make_unique<LaserScene>(laserVariant(effect));laser->setPartyMode(partyMode);laser->setPaletteBeats(paletteBeats);} setWindowTitle(QString("μSIK · %1 · F11 fullscreen · Esc close").arg(names().value(effect))); if (!glFailureLatched) update(); }
     static QStringList names(){return {"Chrome sphere","PsyTunnel","Hiss","Matrixia","Orbit Streams","Glyph Spin","Glyph Trails","Biolume","Fireworks","Circler Tetra","fog_shS","Crawler","AttractorPack","Golden Torus"};}
     void setSound(SoundState s){ sound=s; soundAt=clock.elapsed(); }
     void setWaveform(const QVector<float> &samples){fog.setWaveform(samples);}
@@ -297,8 +312,38 @@ protected:
         }
     }
 #endif
-    void showEvent(QShowEvent *e) override {last=clock.elapsed();QOpenGLWidget::showEvent(e);timer.start();}
-    void hideEvent(QHideEvent *e) override {timer.stop();QOpenGLWidget::hideEvent(e);}
+    void showEvent(QShowEvent *e) override {
+        last = clock.elapsed();
+        QOpenGLWidget::showEvent(e);
+        // isValid() is normally false BEFORE the first successful paint.
+        // paintGL() will start the timer after Qt has initialized the context.
+        if (!glFailureLatched && glInitialized && isValid())
+            timer.start();
+    }
+
+    void hideEvent(QHideEvent *e) override {
+        timer.stop();
+        QOpenGLWidget::hideEvent(e);
+    }
+
+    void paintEvent(QPaintEvent *e) override {
+        // Once context creation fails, do not re-enter Qt's GL initialization
+        // on every repaint. Restarting with another backend is required.
+        if (glFailureLatched) {
+            e->accept();
+            return;
+        }
+        QOpenGLWidget::paintEvent(e);
+        if (isVisible() && !isValid()) {
+            reportGlFailure(
+                "Qt could not create a valid OpenGL 3.3 Core context.\n"
+                "EGL_BAD_MATCH (0x3009) usually means incompatible context/"
+                "surface settings or driver integration.\n\n"
+                "Try Settings -> OpenGL backend -> X11 / GLX, then restart MusiK.\n"
+                "For a one-time test, set MUSIK_GL_BACKEND=x11_glx."
+            );
+        }
+    }
     void toggleBorderless(){
 #ifdef Q_OS_WIN
         HWND hwnd = reinterpret_cast<HWND>(winId());
@@ -396,9 +441,85 @@ protected:
     void leaveEvent(QEvent *e) override {attractorPack.setPointer({});QOpenGLWidget::leaveEvent(e);}
     void mousePressEvent(QMouseEvent *e) override {if(effect==12 && e->button()==Qt::LeftButton)attractorPack.burst();if(effect==3){color=(color+1)%7;glyphCache.clear();update();}QOpenGLWidget::mousePressEvent(e);}
     void initializeGL() override {
-        QObject::connect(context(),&QOpenGLContext::aboutToBeDestroyed,this,[this]{makeCurrent();attractorPack.release();goldenTorus.release();doneCurrent();});
-        initializeOpenGLFunctions();glGenVertexArrays(1,&vao);glBindVertexArray(vao);glDisable(GL_DEPTH_TEST);}
-    void cleanup() {if(!context()){program.reset();cube.reset();return;}makeCurrent();attractorPack.release();goldenTorus.release();program.reset();cube.reset();circler.release();fog.release();crawler.release();if(texture){glDeleteTextures(1,&texture);texture=0;}if(fbo){glDeleteFramebuffers(1,&fbo);fbo=0;}doneCurrent();}
+        QOpenGLContext *gl = context();
+        if (!gl || !gl->isValid()) {
+            reportGlFailure("Qt returned an invalid OpenGL context.");
+            return;
+        }
+
+        QObject::connect(gl, &QOpenGLContext::aboutToBeDestroyed, this, [this] {
+            timer.stop();
+            releaseGlResources(true);
+            // Qt may invalidate a context before the cleanup callback runs.
+            // Ensure the next context will initialize fresh GL resources.
+            glInitialized = false;
+            vao = 0;
+        });
+
+        if (!initializeOpenGLFunctions()) {
+            reportGlFailure("OpenGL 3.3 Core functions are unavailable.");
+            return;
+        }
+
+        glGenVertexArrays(1, &vao);
+        if (!vao) {
+            reportGlFailure("Failed to allocate the OpenGL vertex array.");
+            return;
+        }
+        glBindVertexArray(vao);
+        glDisable(GL_DEPTH_TEST);
+        glInitialized = true;
+
+        const QSurfaceFormat actual = gl->format();
+        qInfo().noquote() << QString("[MusiK] OpenGL context ready: %1.%2, profile=%3, platform=%4")
+            .arg(actual.majorVersion()).arg(actual.minorVersion())
+            .arg(int(actual.profile())).arg(QGuiApplication::platformName());
+    }
+
+    void reportGlFailure(const QString &reason) {
+        if (glFailureLatched)
+            return;
+        glFailureLatched = true;
+        timer.stop();
+        qCritical().noquote() << "[MusiK] OpenGL initialization failed:" << reason;
+        QTimer::singleShot(0, this, [this, reason] {
+            QMessageBox::warning(this, "MusiK - OpenGL unavailable", reason);
+        });
+    }
+
+    void releaseGlResources(bool contextGoingAway) {
+        QOpenGLContext *gl = context();
+        if (!gl || !gl->isValid() || !glInitialized)
+            return;
+        makeCurrent();
+        if (QOpenGLContext::currentContext() != gl) {
+            qWarning("[MusiK] Could not make GL context current for resource cleanup");
+            return;
+        }
+
+        attractorPack.release();
+        goldenTorus.release();
+        circler.release();
+        fog.release();
+        crawler.release();
+        program.reset();
+        cube.reset();
+        fireProgram.reset();
+        if (fireVbo) { glDeleteBuffers(1, &fireVbo); fireVbo = 0; }
+        if (fireVao) { glDeleteVertexArrays(1, &fireVao); fireVao = 0; }
+        if (texture) { glDeleteTextures(1, &texture); texture = 0; }
+        if (fbo) { glDeleteFramebuffers(1, &fbo); fbo = 0; }
+        fw = fh = 0;
+        if (contextGoingAway) {
+            if (vao) { glDeleteVertexArrays(1, &vao); vao = 0; }
+            glInitialized = false;
+        }
+        doneCurrent();
+    }
+
+    void cleanup() {
+        releaseGlResources(false);
+    }
     static QByteArray read(const QString &name){QFile f(QCoreApplication::applicationDirPath()+"/shaders/"+name);if(!f.open(QIODevice::ReadOnly))return {};return f.readAll();}
     std::unique_ptr<QOpenGLShaderProgram> shader(const QString &frag){
         auto p=std::make_unique<QOpenGLShaderProgram>();auto vert=read("scene.vert"),fs=read(frag);
@@ -984,6 +1105,11 @@ protected:
         glBindVertexArray(0);fireProgram->release();glDisable(GL_BLEND);
     }
     void paintGL() override {
+        if (glFailureLatched || !glInitialized)
+            return;
+        // This is only reached after a valid context has been made current.
+        if (!timer.isActive() && isVisible())
+            timer.start();
         auto now=clock.elapsed();const double elapsed=std::max(0.,double(now-last)*.001);float dt=std::clamp(float(elapsed),0.f,.1f);last=now;
         energy+=(sound.energy-energy)*(1-std::exp(-dt/.22f));
         float target=.06f+4.8f*energy+1.2f*sound.mid+.6f*sound.treble+2*sound.pulse;
@@ -1094,6 +1220,8 @@ private:
     float bioPulse=0.f;
     bool bioReady=false;float bioSeconds=0;
     QTimer timer;QElapsedTimer clock; qint64 last=0;
+    bool glInitialized=false;
+    bool glFailureLatched=false;
     bool borderless=false;QRect savedGeometry;Qt::WindowFlags savedFlags;
 #ifdef Q_OS_WIN
     LONG_PTR nativeStyle=0, nativeExStyle=0;
@@ -1599,9 +1727,14 @@ int main(int argc, char **argv) {
     startup.start();
 
     QSettings glSettings(QSettings::defaultFormat(),QSettings::UserScope,"MusiK","MusiKCpp");
-    applyGlBackend(glSettings.value("gl_backend","auto").toString());
+    // Optional temporary override for recovery/diagnostics; does not modify QSettings.
+    const QString configuredBackend = glSettings.value("gl_backend", "auto").toString();
+    const QString overrideBackend = qEnvironmentVariable("MUSIK_GL_BACKEND");
+    const QString selectedBackend = overrideBackend.isEmpty() ? configuredBackend : overrideBackend;
+    applyGlBackend(selectedBackend);
 
     QSurfaceFormat fmt;
+    fmt.setRenderableType(QSurfaceFormat::OpenGL);
     fmt.setVersion(3, 3);
     fmt.setProfile(QSurfaceFormat::CoreProfile);
     fmt.setSwapInterval(1);
@@ -1617,6 +1750,11 @@ int main(int argc, char **argv) {
 
     qInfo() << "[MusiK] Qt initialized:"
             << startup.elapsed() << "ms";
+    qInfo().noquote() << QString("[MusiK] Backend requested=%1 (saved=%2), platform=%3, XCB_GL=%4")
+        .arg(selectedBackend)
+        .arg(configuredBackend)
+        .arg(QGuiApplication::platformName())
+        .arg(qEnvironmentVariable("QT_XCB_GL_INTEGRATION", "(default)"));
 
     PlayerWindow window;
 

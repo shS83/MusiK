@@ -14,10 +14,16 @@ int main(int argc,char **argv){
     visual.setWaveform(waveform);
     visual.setSound({.7f,.4f,.3f,1.f});
     QImage fogImage;
-    for(int effect:{10,11,12}){
+    for(int effect:{10,11,13,12}){
         visual.setEffect(effect);visual.show();visual.beat();
-        QEventLoop loop;QTimer::singleShot(400,&loop,&QEventLoop::quit);loop.exec();
+        if(effect==13){
+            QVector<float> spectrum(2048,0.f);
+            for(int bin=12;bin<1200;bin+=19)spectrum[bin]=.85f;
+            visual.setSpectrum(spectrum,44100);
+        }
+        QEventLoop loop;QTimer::singleShot(effect==13?200:400,&loop,&QEventLoop::quit);loop.exec();
         const auto image=visual.grabFramebuffer();
+        if(effect==13)image.save(QDir::tempPath()+"/musik-golden-torus-cpp.png");
         if(!visual.context()||!visual.context()->isValid()||image.isNull())
             qFatal("Visualizer did not create an OpenGL framebuffer");
         bool changed=false;
@@ -69,6 +75,6 @@ int main(int argc,char **argv){
             if(differences<100)qFatal("New visualizer did not replace the fog_shS scene");
         }
     }
-    qInfo("fog_shS, Crawler and AttractorPack OpenGL smoke test passed");
+    qInfo("fog_shS, Crawler, Golden Torus and AttractorPack OpenGL smoke test passed");
     return 0;
 }

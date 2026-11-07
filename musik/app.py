@@ -26,6 +26,7 @@ from .circler_qt import CirclerVisualizer
 from .fog_qt import FogShSVisualizer
 from .crawler_qt import CrawlerVisualizer
 from .attractor_pack_qt import AttractorPackVisualizer
+from .golden_torus_qt import GoldenTorusVisualizer
 from .folders import choose_folders
 from .settings import SettingsDialog, THEMES, EFFECTS, GRADIENTS, default_store, load_settings
 from .gl_backend import apply_backend
@@ -222,7 +223,7 @@ class MainWindow(QMainWindow):
         self.history_index = -1
         self.history_navigation = False
         self.setWindowTitle("μSIK")
-        self.resize(1130, 870)
+        self.resize(1280, 870)
         self.setMinimumSize(930, 720)
         self.setStyleSheet(STYLE)
         self.current_item = None
@@ -603,6 +604,8 @@ class MainWindow(QMainWindow):
         visual = self.visualizer
         self.analysis.beat.disconnect(visual.on_beat)
         self.analysis.bands.disconnect(visual.on_bands)
+        if isinstance(visual, GoldenTorusVisualizer):
+            self.analysis.spectrum.disconnect(visual.on_spectrum)
         if isinstance(visual, EffectVisualizer):
             self.analysis.energy.disconnect(visual.on_energy)
             self.analysis.phrase.disconnect(visual.on_phrase)
@@ -1008,7 +1011,8 @@ class MainWindow(QMainWindow):
                                else FogShSVisualizer(self) if effect == EFFECTS.index("fog_shS")
                                else CrawlerVisualizer(self) if effect == EFFECTS.index("Crawler")
                                else AttractorPackVisualizer(self) if effect == EFFECTS.index("AttractorPack")
-                               else Visualizer(self) if effect == 0
+                               else GoldenTorusVisualizer(self) if effect == EFFECTS.index("Golden Torus")
+                                else Visualizer(self) if effect == 0
                                else EffectVisualizer(effect, self))
             self.visualizer_effect = effect
             self.visualizer.installEventFilter(self)
@@ -1022,6 +1026,8 @@ class MainWindow(QMainWindow):
                 self.analysis.energy.connect(self.visualizer.on_energy)
             self.analysis.beat.connect(self.visualizer.on_beat)
             self.analysis.bands.connect(self.visualizer.on_bands)
+            if isinstance(self.visualizer, GoldenTorusVisualizer):
+                self.analysis.spectrum.connect(self.visualizer.on_spectrum)
             self.visualizer.failed.connect(self.visualizer_failed)
             if geometry is not None:
                 self.visualizer.setGeometry(geometry)
